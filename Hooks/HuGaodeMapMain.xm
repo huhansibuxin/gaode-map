@@ -427,6 +427,88 @@ static NSURL *hu_gaodemap_urlForMapItems(NSArray *items) {
     return u;
 }
 
+#pragma mark - 打开通道（v1.0.1：诊断 + 兜底）
+
+// 兜底：UIApplication.openURL 回调失败/超时时改走 LSApplicationWorkspace
+static void hu_gaodemap_fallbackOpen(NSURL *u, NSString *tag, NSString *why) {
+    if (!u) return;
+    hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback tag=%@ why=%@ url=%@",
+                     tag, why, u.absoluteString]);
+    @try {
+        id wsObj = nil;
+        Class lawCls = NSClassFromString(@"LSApplicationWorkspace");
+        if (!lawCls) {
+            hu_gaodemap_log(@"[OPEN] fallback: LSApplicationWorkspace 类不存在");
+            return;
+        }
+        if ([(id)lawCls respondsToSelector:@selector(defaultWorkspace)]) {
+            wsObj = [(id)lawCls defaultWorkspace];
+        }
+        if (!wsObj) {
+            hu_gaodemap_log(@"[OPEN] fallback: defaultWorkspace=nil");
+            return;
+        }
+        LSApplicationWorkspace *ws = (LSApplicationWorkspace *)wsObj;
+        if ([ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
+            BOOL r = [ws openSensitiveURL:u withOptions:@{}];
+            hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback openSensitiveURL ret=%d", (int)r]);
+            if (r) return;
+        } else {
+            hu_gaodemap_log(@"[OPEN] fallback: 不支持 openSensitiveURL:withOptions:");
+        }
+        if ([ws respondsToSelector:@selector(openURL:withOptions:)]) {
+            BOOL r2 = [ws openURL:u withOptions:@{}];
+            hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback openURL:withOptions: ret=%d", (int)r2]);
+        }
+    } @catch (NSException *e) {
+        hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback 异常 %@", e]);
+    }
+}
+
+// 实际发起一次 openURL，并记录回调结果；回调失败/1.2s 未回调则兜底
+static void hu_gaodemap_openNow(NSURL *u, NSString *tag) {
+    if (!u) return;
+    UIApplication *app = [UIApplication sharedApplication];
+    CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    hu_gaodemap_log([NSString stringWithFormat:
+                     @"[OPEN] begin tag=%@ mainThread=%d state=%ld url=%@",
+                     tag, (int)[NSThread isMainThread], (long)app.applicationState, u.absoluteString]);
+    __block BOOL finished = NO;
+    __block BOOL okResult = NO;
+    @try {
+        [app openURL:u options:@{} completionHandler:^(BOOL ok) {
+            finished = YES;
+            okResult = ok;
+            hu_gaodemap_log([NSString stringWithFormat:
+                             @"[OPEN] result tag=%@ ok=%d elapsed=%.0fms",
+                             tag, (int)ok, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0]);
+            if (!ok) hu_gaodemap_fallbackOpen(u, tag, @"ok=0");
+        }];
+    } @catch (NSException *e) {
+        hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] begin 异常 %@", e]);
+        hu_gaodemap_fallbackOpen(u, tag, @"exception");
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!finished) {
+            hu_gaodemap_log([NSString stringWithFormat:
+                             @"[OPEN] timeout1200 tag=%@ (completion 未回调)", tag]);
+            hu_gaodemap_fallbackOpen(u, tag, @"timeout");
+        }
+    });
+}
+
+// 主线程上直接发起；非主线程再切主线程
+static void hu_gaodemap_openAsync(NSURL *u, NSString *tag) {
+    if (!u) return;
+    if ([NSThread isMainThread]) {
+        hu_gaodemap_openNow(u, tag);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ hu_gaodemap_openNow(u, tag); });
+    }
+}
+
 #pragma mark - Hooks
 
 %hook UIApplication
@@ -478,9 +560,7 @@ static NSURL *hu_gaodemap_urlForMapItems(NSArray *items) {
 - (BOOL)openInMapsWithLaunchOptions:(NSDictionary *)launchOptions {
     NSURL *u = hu_gaodemap_urlForMapItem(self);
     if (u) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
-        });
+        hu_gaodemap_openAsync(u, @"MKMapItem");
         return YES;
     }
     double lat = 0, lon = 0; BOOL has = NO; NSString *nm = nil;
@@ -495,11 +575,8 @@ static NSURL *hu_gaodemap_urlForMapItems(NSArray *items) {
                   completionHandler:(void (^)(BOOL))completionHandler {
     NSURL *u = hu_gaodemap_urlForMapItem(self);
     if (u) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:^(BOOL ok) {
-                if (completionHandler) completionHandler(ok);
-            }];
-        });
+        hu_gaodemap_openAsync(u, @"MKMapItem(fromScene)");
+        if (completionHandler) completionHandler(YES);
         return;
     }
     double lat = 0, lon = 0; BOOL has = NO; NSString *nm = nil;
@@ -512,9 +589,7 @@ static NSURL *hu_gaodemap_urlForMapItems(NSArray *items) {
 + (BOOL)openMapsWithItems:(NSArray *)mapItems launchOptions:(NSDictionary *)launchOptions {
     NSURL *u = hu_gaodemap_urlForMapItems(mapItems);
     if (u) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
-        });
+        hu_gaodemap_openAsync(u, @"MKMapItems");
         return YES;
     }
     hu_gaodemap_log([NSString stringWithFormat:@"入口 MKMapItem.openMapsWithItems count=%lu 未命中",

@@ -17,3 +17,10 @@
 @property (nonatomic, readonly) MKPlacemark *placemark;
 - (BOOL)openInMapsWithLaunchOptions:(NSDictionary *)launchOptions;
 @end
+
+// 兜底打开通道（不链接 MobileCoreServices；运行时按名取用）
+@interface LSApplicationWorkspace : NSObject
++ (instancetype)defaultWorkspace;
+- (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options;
+- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options;
+@end
