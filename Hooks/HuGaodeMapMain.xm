@@ -474,11 +474,9 @@ static void hu_gaodemap_openNow(NSURL *u, NSString *tag) {
                      @"[OPEN] begin tag=%@ mainThread=%d state=%ld url=%@",
                      tag, (int)[NSThread isMainThread], (long)app.applicationState, u.absoluteString]);
     __block BOOL finished = NO;
-    __block BOOL okResult = NO;
     @try {
         [app openURL:u options:@{} completionHandler:^(BOOL ok) {
             finished = YES;
-            okResult = ok;
             hu_gaodemap_log([NSString stringWithFormat:
                              @"[OPEN] result tag=%@ ok=%d elapsed=%.0fms",
                              tag, (int)ok, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0]);
