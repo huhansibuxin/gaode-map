@@ -1,6 +1,6 @@
 Package: com.huhansibuxin.gaodemap
 Name: 高德地图
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm
 Description: 地图链接跳转高德（TrollFools 注入单个 App，始终开启）
 Maintainer: huhansibuxin

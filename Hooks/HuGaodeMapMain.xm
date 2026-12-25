@@ -1,4 +1,4 @@
-// HuGaodeMapMain.xm — 高德地图（GaodeMap）v1.0.0
+// HuGaodeMapMain.xm — 高德地图（GaodeMap）v1.0.2
 //
 // 独立的「调用方 App 进程内」地图链接重定向插件：
 //   用 TrollFools 注入到哪个 App（抖音 / Soul / 其他），就在那个 App 内生效。
@@ -10,6 +10,9 @@
 //   · -[MKMapItem openInMapsWithLaunchOptions:(fromScene:completionHandler:)]
 //   · +[MKMapItem openMapsWithItems:launchOptions:]
 // 命中苹果地图 / 百度地图 → 换成 iosamap:// 再打开；其余 URL 原样放行。
+//
+// v1.0.2 简化：删除 v1.0.1 为定位 lsd 拦截加的 completion 兜底/1.2s 定时器/入口日志；
+//   统一一条 openURL 出口，非主线程切主线程；日志只记命中/未命中，异步串行落盘不占主线程。
 //
 // 日志（仅 log 版，-DHGMAP_NO_LOG=1 编译的 pure 版整段剥离）：
 //   写到目标 App 自己的沙盒 Documents/gaodemap.log（绝不写 TMPDIR / 共享目录）。
@@ -27,7 +30,7 @@
 
 static NSString * const hu_gaodemap_sourceApp = @"GaodeMap";
 
-#pragma mark - 日志
+#pragma mark - 日志（仅 log 版；异步串行队列写盘，不阻塞主线程）
 
 #if HGMAP_ENABLE_LOGS
 static NSString *hu_gaodemap_timestamp(void) {
@@ -41,23 +44,31 @@ static NSString *hu_gaodemap_timestamp(void) {
     return [NSString stringWithFormat:@"%s.%03d %s", buf, (int)(tv.tv_usec / 1000), zone];
 }
 
-static void hu_gaodemap_log(NSString *line) {
+static void hu_gaodemap_logWrite(NSString *msg) {
     @try {
         NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
         NSString *path = [dir stringByAppendingPathComponent:@"gaodemap.log"];
-        NSString *msg = [NSString stringWithFormat:@"[%@] %@\n",
-                         hu_gaodemap_timestamp(), line ?: @""];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) {
+            [fm createFileAtPath:path contents:nil attributes:nil];
+        }
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (!fh) {
-            [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-            fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        }
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:[msg dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh closeFile];
-        }
+        if (!fh) return;
+        [fh seekToEndOfFile];
+        [fh writeData:[msg dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
     } @catch (NSException *e) {}
+}
+
+static void hu_gaodemap_log(NSString *line) {
+    NSString *msg = [NSString stringWithFormat:@"[%@] %@\n",
+                     hu_gaodemap_timestamp(), line ?: @""];
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("hu.gaodemap.log", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(q, ^{ hu_gaodemap_logWrite(msg); });
 }
 #else
 #define hu_gaodemap_log(...) ((void)0)
@@ -304,6 +315,8 @@ static NSString *hu_gaodemap_convert(NSString *s) {
     if (![s isKindOfClass:NSString.class] || s.length == 0) return nil;
     NSString *trimmed = hu_gaodemap_trim(s);
     if (trimmed.length == 0 || trimmed.length > 4096) return nil;
+    // 快速预筛：本插件能识别的苹果/百度地图链接（maps: / maps.apple.com / baidumap: / map.baidu.com）都含 "map"
+    if ([trimmed rangeOfString:@"map" options:NSCaseInsensitiveSearch].location == NSNotFound) return nil;
     NSURLComponents *c = hu_gaodemap_components(trimmed);
     if (!c) {
         NSString *low = trimmed.lowercaseString;
@@ -337,23 +350,17 @@ static NSURL *hu_gaodemap_urlWithString(NSString *s) {
     return [NSURL URLWithString:s] ?: [NSURL URLWithString:hu_gaodemap_sanitize(s)];
 }
 
-static NSString *hu_gaodemap_desc(id obj) {
-    if ([obj isKindOfClass:NSURL.class]) return [(NSURL *)obj absoluteString];
-    if ([obj isKindOfClass:NSString.class]) return (NSString *)obj;
-    return obj ? [obj description] : @"nil";
-}
-
+// 返回 nil 表示不是苹果/百度地图链接
 static NSURL *hu_gaodemap_rewriteURL(id obj) {
     if (![obj isKindOfClass:NSURL.class]) return nil;
-    NSURL *url = (NSURL *)obj;
-    NSString *raw = url.absoluteString;
+    NSString *raw = [(NSURL *)obj absoluteString];
     if (raw.length == 0) return nil;
     NSString *amap = nil;
     @try { amap = hu_gaodemap_convert(raw); } @catch (NSException *e) { amap = nil; }
     if (amap.length == 0) return nil;
     NSURL *out = hu_gaodemap_urlWithString(amap);
     if (!out) return nil;
-    hu_gaodemap_log([NSString stringWithFormat:@"URL 重定向 %@ → %@", raw, amap]);
+    hu_gaodemap_log([NSString stringWithFormat:@"[URL] %@ → %@", raw, amap]);
     return out;
 }
 
@@ -400,12 +407,7 @@ static NSURL *hu_gaodemap_urlForMapItem(id item) {
     if (has) amap = hu_gaodemap_amapViewURL(name.length ? name : @"位置", lat, lon);
     else if (name.length) amap = hu_gaodemap_amapPoiURL(name);
     if (amap.length == 0) return nil;
-    NSURL *u = hu_gaodemap_urlWithString(amap);
-    if (u) {
-        hu_gaodemap_log([NSString stringWithFormat:@"MKMapItem 重定向 %@ lat=%.6f lon=%.6f has=%d",
-                         name ?: @"-", lat, lon, (int)has]);
-    }
-    return u;
+    return hu_gaodemap_urlWithString(amap);
 }
 
 // +[MKMapItem openMapsWithItems:launchOptions:]：单点 → 查看；多个（起点,终点）→ 路线
@@ -419,92 +421,25 @@ static NSURL *hu_gaodemap_urlForMapItems(NSArray *items) {
     hu_gaodemap_placeInfo(items[items.count - 1], &dLat, &dLon, &hasD, &dName);
     if (!hasD) return hu_gaodemap_urlForMapItem(items[items.count - 1]);
     NSString *amap = hu_gaodemap_amapPathURL(hasS, sLat, sLon, sName, hasD, dLat, dLon, dName, 0);
-    NSURL *u = hu_gaodemap_urlWithString(amap);
-    if (u) {
-        hu_gaodemap_log([NSString stringWithFormat:@"MKMapItems(%lu) 重定向 %@ → %@",
-                         (unsigned long)items.count, dName ?: @"-", amap]);
-    }
-    return u;
+    return hu_gaodemap_urlWithString(amap);
 }
 
-#pragma mark - 打开通道（v1.0.1：诊断 + 兜底）
+#pragma mark - 打开出口（单一出口：主线程直接 openURL，非主线程切主线程）
 
-// 兜底：UIApplication.openURL 回调失败/超时时改走 LSApplicationWorkspace
-static void hu_gaodemap_fallbackOpen(NSURL *u, NSString *tag, NSString *why) {
+static void hu_gaodemap_open(NSURL *u, NSString *tag) {
     if (!u) return;
-    hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback tag=%@ why=%@ url=%@",
-                     tag, why, u.absoluteString]);
-    @try {
-        id wsObj = nil;
-        Class lawCls = NSClassFromString(@"LSApplicationWorkspace");
-        if (!lawCls) {
-            hu_gaodemap_log(@"[OPEN] fallback: LSApplicationWorkspace 类不存在");
-            return;
+    (void)tag;
+    hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] %@ %@", tag, u.absoluteString]);
+    dispatch_block_t run = ^{
+        @try {
+            UIApplication *app = [UIApplication sharedApplication];
+            [app openURL:u options:@{} completionHandler:nil];
+        } @catch (NSException *e) {
+            hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] 异常 %@", e]);
         }
-        if ([(id)lawCls respondsToSelector:@selector(defaultWorkspace)]) {
-            wsObj = [(id)lawCls defaultWorkspace];
-        }
-        if (!wsObj) {
-            hu_gaodemap_log(@"[OPEN] fallback: defaultWorkspace=nil");
-            return;
-        }
-        LSApplicationWorkspace *ws = (LSApplicationWorkspace *)wsObj;
-        if ([ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
-            BOOL r = [ws openSensitiveURL:u withOptions:@{}];
-            hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback openSensitiveURL ret=%d", (int)r]);
-            if (r) return;
-        } else {
-            hu_gaodemap_log(@"[OPEN] fallback: 不支持 openSensitiveURL:withOptions:");
-        }
-        if ([ws respondsToSelector:@selector(openURL:withOptions:)]) {
-            BOOL r2 = [ws openURL:u withOptions:@{}];
-            hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback openURL:withOptions: ret=%d", (int)r2]);
-        }
-    } @catch (NSException *e) {
-        hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] fallback 异常 %@", e]);
-    }
-}
-
-// 实际发起一次 openURL，并记录回调结果；回调失败/1.2s 未回调则兜底
-static void hu_gaodemap_openNow(NSURL *u, NSString *tag) {
-    if (!u) return;
-    UIApplication *app = [UIApplication sharedApplication];
-    CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-    hu_gaodemap_log([NSString stringWithFormat:
-                     @"[OPEN] begin tag=%@ mainThread=%d state=%ld url=%@",
-                     tag, (int)[NSThread isMainThread], (long)app.applicationState, u.absoluteString]);
-    __block BOOL finished = NO;
-    @try {
-        [app openURL:u options:@{} completionHandler:^(BOOL ok) {
-            finished = YES;
-            hu_gaodemap_log([NSString stringWithFormat:
-                             @"[OPEN] result tag=%@ ok=%d elapsed=%.0fms",
-                             tag, (int)ok, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0]);
-            if (!ok) hu_gaodemap_fallbackOpen(u, tag, @"ok=0");
-        }];
-    } @catch (NSException *e) {
-        hu_gaodemap_log([NSString stringWithFormat:@"[OPEN] begin 异常 %@", e]);
-        hu_gaodemap_fallbackOpen(u, tag, @"exception");
-        return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (!finished) {
-            hu_gaodemap_log([NSString stringWithFormat:
-                             @"[OPEN] timeout1200 tag=%@ (completion 未回调)", tag]);
-            hu_gaodemap_fallbackOpen(u, tag, @"timeout");
-        }
-    });
-}
-
-// 主线程上直接发起；非主线程再切主线程
-static void hu_gaodemap_openAsync(NSURL *u, NSString *tag) {
-    if (!u) return;
-    if ([NSThread isMainThread]) {
-        hu_gaodemap_openNow(u, tag);
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{ hu_gaodemap_openNow(u, tag); });
-    }
+    };
+    if ([NSThread isMainThread]) run();
+    else dispatch_async(dispatch_get_main_queue(), run);
 }
 
 #pragma mark - Hooks
@@ -514,15 +449,11 @@ static void hu_gaodemap_openAsync(NSURL *u, NSString *tag) {
 - (void)openURL:(NSURL *)url options:(NSDictionary *)options
         completionHandler:(void (^)(BOOL))completionHandler {
     NSURL *m = hu_gaodemap_rewriteURL(url);
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 UIApplication.openURL:options: %@%@",
-                     hu_gaodemap_desc(url), m ? @" →已改写" : @""]);
     %orig(m ? m : url, options, completionHandler);
 }
 
 - (BOOL)openURL:(NSURL *)url {
     NSURL *m = hu_gaodemap_rewriteURL(url);
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 UIApplication.openURL: %@%@",
-                     hu_gaodemap_desc(url), m ? @" →已改写" : @""]);
     return %orig(m ? m : url);
 }
 
@@ -532,22 +463,16 @@ static void hu_gaodemap_openAsync(NSURL *u, NSString *tag) {
 
 - (BOOL)openURL:(NSURL *)url {
     NSURL *m = hu_gaodemap_rewriteURL(url);
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 LSApplicationWorkspace.openURL: %@%@",
-                     hu_gaodemap_desc(url), m ? @" →已改写" : @""]);
     return %orig(m ? m : url);
 }
 
 - (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options {
     NSURL *m = hu_gaodemap_rewriteURL(url);
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 LSApplicationWorkspace.openURL:withOptions: %@%@",
-                     hu_gaodemap_desc(url), m ? @" →已改写" : @""]);
     return %orig(m ? m : url, options);
 }
 
 - (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options {
     NSURL *m = hu_gaodemap_rewriteURL(url);
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 LSApplicationWorkspace.openSensitiveURL:withOptions: %@%@",
-                     hu_gaodemap_desc(url), m ? @" →已改写" : @""]);
     return %orig(m ? m : url, options);
 }
 
@@ -558,13 +483,10 @@ static void hu_gaodemap_openAsync(NSURL *u, NSString *tag) {
 - (BOOL)openInMapsWithLaunchOptions:(NSDictionary *)launchOptions {
     NSURL *u = hu_gaodemap_urlForMapItem(self);
     if (u) {
-        hu_gaodemap_openAsync(u, @"MKMapItem");
+        hu_gaodemap_open(u, @"MKMapItem");
         return YES;
     }
-    double lat = 0, lon = 0; BOOL has = NO; NSString *nm = nil;
-    hu_gaodemap_placeInfo(self, &lat, &lon, &has, &nm);
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 MKMapItem.openInMapsWithLaunchOptions 未命中 name=%@ lat=%.6f lon=%.6f has=%d",
-                     nm ?: @"-", lat, lon, (int)has]);
+    hu_gaodemap_log(@"[MAP] MKMapItem 未命中（无坐标/名称），原样打开 Apple 地图");
     return %orig(launchOptions);
 }
 
@@ -573,25 +495,21 @@ static void hu_gaodemap_openAsync(NSURL *u, NSString *tag) {
                   completionHandler:(void (^)(BOOL))completionHandler {
     NSURL *u = hu_gaodemap_urlForMapItem(self);
     if (u) {
-        hu_gaodemap_openAsync(u, @"MKMapItem(fromScene)");
+        hu_gaodemap_open(u, @"MKMapItem(fromScene)");
         if (completionHandler) completionHandler(YES);
         return;
     }
-    double lat = 0, lon = 0; BOOL has = NO; NSString *nm = nil;
-    hu_gaodemap_placeInfo(self, &lat, &lon, &has, &nm);
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 MKMapItem.openInMaps(fromScene) 未命中 name=%@ lat=%.6f lon=%.6f has=%d",
-                     nm ?: @"-", lat, lon, (int)has]);
+    hu_gaodemap_log(@"[MAP] MKMapItem(fromScene) 未命中（无坐标/名称），原样打开 Apple 地图");
     %orig(launchOptions, scene, completionHandler);
 }
 
 + (BOOL)openMapsWithItems:(NSArray *)mapItems launchOptions:(NSDictionary *)launchOptions {
     NSURL *u = hu_gaodemap_urlForMapItems(mapItems);
     if (u) {
-        hu_gaodemap_openAsync(u, @"MKMapItems");
+        hu_gaodemap_open(u, @"MKMapItems");
         return YES;
     }
-    hu_gaodemap_log([NSString stringWithFormat:@"入口 MKMapItem.openMapsWithItems count=%lu 未命中",
-                     (unsigned long)([mapItems isKindOfClass:NSArray.class] ? mapItems.count : 0)]);
+    hu_gaodemap_log(@"[MAP] MKMapItems 未命中，原样打开 Apple 地图");
     return %orig(mapItems, launchOptions);
 }
 
