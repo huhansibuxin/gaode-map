@@ -1,0 +1,120 @@
+name: Build GaodeMap
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+  THEOS: ${{ github.workspace }}/theos-roothide
+
+jobs:
+  build:
+    name: Build dylib (log + pure)
+    runs-on: macos-14
+    steps:
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '15.4'
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Environment
+        run: |
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "THEOS_IGNORE_PARALLEL_BUILDING_NOTICE=yes" >> "$HOME/.theosrc"
+
+      - name: Checkout Theos (RootHide)
+        uses: actions/checkout@v4
+        with:
+          repository: roothide/theos
+          path: theos-roothide
+          submodules: recursive
+
+      - name: Install iOS SDK (iPhoneOS16.5)
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          if [ -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            echo "iPhoneOS16.5.sdk already present"
+            exit 0
+          fi
+          SDK_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$SDK_STAGE"' EXIT
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$SDK_STAGE/sdks"
+          git -C "$SDK_STAGE/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          cp -R "$SDK_STAGE/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          ls -1 "$THEOS/sdks"
+
+      - name: Install Theos dependencies
+        run: |
+          brew install ldid dpkg xz
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Build log dylib
+        run: |
+          set -euo pipefail
+          make clean >/dev/null 2>&1 || true
+          rm -rf packages
+          make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+          DEB=$(find packages -name "*.deb" -type f | head -1)
+          test -n "$DEB"
+          rm -rf /tmp/ex_log && mkdir -p /tmp/ex_log
+          dpkg-deb -x "$DEB" /tmp/ex_log
+          DYLIB=$(find /tmp/ex_log -name 'HuGaodeMap.dylib' -type f | head -1)
+          test -n "$DYLIB"
+          mkdir -p dist/log dist/pure
+          cp "$DYLIB" dist/log/HuGaodeMap.dylib
+          echo "== log dylib: $(ls -la dist/log/HuGaodeMap.dylib)"
+
+      - name: Verify log dylib
+        run: |
+          set -euo pipefail
+          strings dist/log/HuGaodeMap.dylib > /tmp/s_log.txt
+          grep -q "gaodemap.log" /tmp/s_log.txt
+          grep -q "iosamap://" /tmp/s_log.txt
+          echo "log dylib verify OK"
+
+      - name: Build pure dylib
+        run: |
+          set -euo pipefail
+          make clean >/dev/null 2>&1 || true
+          rm -rf packages
+          make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 HGMAP_NO_LOG=1
+          DEB=$(find packages -name "*.deb" -type f | head -1)
+          test -n "$DEB"
+          rm -rf /tmp/ex_pure && mkdir -p /tmp/ex_pure
+          dpkg-deb -x "$DEB" /tmp/ex_pure
+          DYLIB=$(find /tmp/ex_pure -name 'HuGaodeMap.dylib' -type f | head -1)
+          test -n "$DYLIB"
+          cp "$DYLIB" dist/pure/HuGaodeMap.dylib
+          echo "== pure dylib: $(ls -la dist/pure/HuGaodeMap.dylib)"
+
+      - name: Verify pure dylib (logs stripped)
+        run: |
+          set -euo pipefail
+          strings dist/pure/HuGaodeMap.dylib > /tmp/s_pure.txt
+          if grep -q "gaodemap.log" /tmp/s_pure.txt; then echo "ERROR: pure 仍含 gaodemap.log"; exit 1; fi
+          grep -q "iosamap://" /tmp/s_pure.txt
+          echo "pure dylib verify OK"
+
+      - name: Upload log dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: GaodeMap-dylib-log
+          path: dist/log/HuGaodeMap.dylib
+          if-no-files-found: error
+
+      - name: Upload pure dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: GaodeMap-dylib-pure
+          path: dist/pure/HuGaodeMap.dylib
+          if-no-files-found: error
